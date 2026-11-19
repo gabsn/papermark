@@ -1,11 +1,19 @@
-// Object storage on the local filesystem, shared by the S3, Vercel Blob and tus
-// replacements. Layout under dataPath("files"):
+// Object storage, shared by the S3, Vercel Blob and tus replacements.
+// Layout under dataPath("files"):
 //   s3/<bucket>/<key>          objects of an S3 bucket
 //   public/<pathname>          public blobs (Vercel Blob replacement)
 //   .meta/<area>/<key>.json    content type, disposition, ETag... of each object
 //   .multipart/<uploadId>/     parts of S3 multipart uploads in progress
 //   .tus/<area>/<id>.json|data tus uploads in progress
 //   .tmp/                      files being written, renamed into place when complete
+//
+// Two backends, same key layout. Without NEXT_PRIVATE_UPLOAD_ENDPOINT, every
+// entry above is a local file under dataPath() — the single-machine layout the
+// deck ran from the start. With the endpoint set (R2), the object areas live
+// in a real S3-compatible bucket with the same keys and their metadata as S3
+// object headers; tus scratch, tmp files and the small multipart index stay
+// local, and only object bytes move. Both modes come from the same build: the
+// SDK is loaded on first use, and only in S3 mode.
 import type { Readable } from "node:stream";
 
 import {
@@ -17,6 +25,7 @@ import {
   nodeStream,
   nodeStreamPromises,
 } from "./node";
+import * as s3 from "./s3-transport";
 
 export type ObjectMeta = {
   contentType?: string;
@@ -185,6 +194,15 @@ export async function putObject(
 ): Promise<ObjectInfo> {
   objectFile(area, key); // validate before spooling the body
   const { tmp, md5 } = await spool(body);
+  if (s3.s3Enabled()) {
+    try {
+      // The spooled file is the upload body: the SDK needs a length for a
+      // streamed body, and the md5 makes the synthesized ETag truthful.
+      return await putS3FromFile(area, key, tmp, meta, `"${md5.toString("hex")}"`);
+    } finally {
+      await nodeFsp().rm(tmp, { force: true });
+    }
+  }
   return install(area, key, tmp, {
     ...cleanMeta(meta),
     etag: `"${md5.toString("hex")}"`,
@@ -199,16 +217,84 @@ export async function putObjectFromFile(
   meta: ObjectMeta = {},
 ) {
   objectFile(area, key);
+  if (s3.s3Enabled()) {
+    const stat = await nodeFsp().stat(source);
+    const info = await putS3FromFile(area, key, source, meta, undefined, stat.size);
+    // Same contract as the fs mode: the caller gives the file up.
+    await nodeFsp().rm(source, { force: true });
+    return info;
+  }
   const etag = `"${await md5OfFile(source)}"`;
   const tmp = await tmpFile();
   await nodeFsp().rename(source, tmp);
   return install(area, key, tmp, { ...cleanMeta(meta), etag });
 }
 
+/** Uploads a local file to S3; the file stays the caller's (fs mode installs it). */
+async function putS3FromFile(
+  area: string,
+  key: string,
+  file: string,
+  meta: ObjectMeta,
+  fallbackEtag: string | undefined,
+  size?: number,
+): Promise<ObjectInfo> {
+  const clean = cleanMeta(meta);
+  const contentType = clean.contentType ?? guessContentType(key);
+  const length = size ?? (await nodeFsp().stat(file)).size;
+  const { PutObjectCommand } = await s3.sdk();
+  const target = s3.areaTarget(area, key);
+  const response = await s3.send(
+    new PutObjectCommand({
+      Bucket: target.bucket,
+      Key: target.key,
+      Body: nodeFs().createReadStream(file),
+      ContentLength: length,
+      ContentType: contentType,
+      ...(clean.contentDisposition && {
+        ContentDisposition: clean.contentDisposition,
+      }),
+      ...(clean.cacheControl && { CacheControl: clean.cacheControl }),
+      ...(clean.metadata && { Metadata: clean.metadata }),
+    }),
+  );
+  return {
+    key,
+    size: length,
+    etag: response.ETag ?? fallbackEtag ?? `"${length.toString(16)}"`,
+    lastModified: new Date(),
+    ...clean,
+    // After the spread, so the fallback wins over clean.contentType's absence.
+    contentType,
+  };
+}
+
 export async function statObject(
   area: string,
   key: string,
 ): Promise<ObjectInfo | null> {
+  if (s3.s3Enabled()) {
+    const { HeadObjectCommand } = await s3.sdk();
+    const target = s3.areaTarget(area, key);
+    try {
+      const head = await s3.send(
+        new HeadObjectCommand({ Bucket: target.bucket, Key: target.key }),
+      );
+      return {
+        key,
+        size: head.ContentLength ?? 0,
+        etag: head.ETag ?? `"${(head.ContentLength ?? 0).toString(16)}"`,
+        lastModified: head.LastModified ?? new Date(),
+        contentType: head.ContentType ?? guessContentType(key),
+        contentDisposition: head.ContentDisposition,
+        cacheControl: head.CacheControl,
+        metadata: head.Metadata,
+      };
+    } catch (error) {
+      if (s3.isNoSuchKey(error)) return null;
+      throw error;
+    }
+  }
   const file = objectFile(area, key);
   let stat;
   try {
@@ -230,11 +316,25 @@ export async function statObject(
   };
 }
 
-export function readObject(
+export async function readObject(
   area: string,
   key: string,
   range?: { start: number; end: number },
-): Readable {
+): Promise<Readable> {
+  if (s3.s3Enabled()) {
+    const { GetObjectCommand } = await s3.sdk();
+    const target = s3.areaTarget(area, key);
+    const response = await s3.send(
+      new GetObjectCommand({
+        Bucket: target.bucket,
+        Key: target.key,
+        ...(range && { Range: `bytes=${range.start}-${range.end}` }),
+      }),
+    );
+    // The Node SDK returns the body as a Readable stream, which is what every
+    // caller of this function pipes.
+    return response.Body as Readable;
+  }
   return nodeFs().createReadStream(objectFile(area, key), range);
 }
 
@@ -251,6 +351,14 @@ async function prune(dir: string, stop: string) {
 }
 
 export async function deleteObject(area: string, key: string) {
+  if (s3.s3Enabled()) {
+    const { DeleteObjectCommand } = await s3.sdk();
+    const target = s3.areaTarget(area, key);
+    await s3.send(
+      new DeleteObjectCommand({ Bucket: target.bucket, Key: target.key }),
+    );
+    return;
+  }
   const file = objectFile(area, key);
   const meta = metaFile(area, key);
   await nodeFsp().rm(file, { force: true });
@@ -276,6 +384,30 @@ export async function copyObject(
         cacheControl: source.cacheControl,
         metadata: source.metadata,
       });
+  if (s3.s3Enabled()) {
+    const { CopyObjectCommand } = await s3.sdk();
+    const fromTarget = s3.areaTarget(from.area, from.key);
+    const toTarget = s3.areaTarget(to.area, to.key);
+    await s3.send(
+      new CopyObjectCommand({
+        Bucket: toTarget.bucket,
+        Key: toTarget.key,
+        CopySource: s3.copySource(fromTarget),
+        // A copy onto itself with REPLACE is how metadata is rewritten; a copy
+        // onto another key keeps the source's headers unless replaced.
+        MetadataDirective: replaceMeta ? "REPLACE" : "COPY",
+        ...(replaceMeta && {
+          ContentType: meta.contentType ?? guessContentType(to.key),
+          ...(meta.contentDisposition && {
+            ContentDisposition: meta.contentDisposition,
+          }),
+          ...(meta.cacheControl && { CacheControl: meta.cacheControl }),
+          ...(meta.metadata && { Metadata: meta.metadata }),
+        }),
+      }),
+    );
+    return (await statObject(to.area, to.key))!;
+  }
   if (from.area === to.area && from.key === to.key) {
     await writeFileAtomic(
       metaFile(to.area, to.key),
@@ -290,6 +422,26 @@ export async function copyObject(
 
 /** All keys of an area starting with `prefix`, sorted. */
 export async function listKeys(area: string, prefix = ""): Promise<string[]> {
+  if (s3.s3Enabled()) {
+    const { ListObjectsV2Command } = await s3.sdk();
+    const { bucket, prefix: areaPrefix } = s3.areaPrefix(area);
+    const keys: string[] = [];
+    let token: string | undefined;
+    do {
+      const page = await s3.send(
+        new ListObjectsV2Command({
+          Bucket: bucket,
+          Prefix: areaPrefix + prefix,
+          ContinuationToken: token,
+        }),
+      );
+      for (const item of page.Contents ?? []) {
+        if (item.Key) keys.push(item.Key.slice(areaPrefix.length));
+      }
+      token = page.IsTruncated ? page.NextContinuationToken : undefined;
+    } while (token);
+    return keys.sort();
+  }
   const root = areaRoot(area);
   // Only walk the folder the prefix points into.
   const dirPrefix = prefix.includes("/")
@@ -328,10 +480,12 @@ export async function listKeys(area: string, prefix = ""): Promise<string[]> {
 type MultipartInfo = { area: string; key: string; meta: ObjectMeta; initiated: string };
 
 const multipartDir = (uploadId: string) => {
-  if (!/^[a-f0-9]{32}$/.test(uploadId)) {
-    throw new StoreError("NoSuchUpload", "The specified upload does not exist");
-  }
-  return filesPath(".multipart", uploadId);
+  // S3 upload ids are not filesystem-safe (base64-ish): the local index is
+  // keyed by the sha256 of the id, which is 32 hex characters like the fs ids.
+  const localId = /^[a-f0-9]{32}$/.test(uploadId)
+    ? uploadId
+    : nodeCrypto().createHash("sha256").update(uploadId).digest("hex");
+  return filesPath(".multipart", localId);
 };
 const partName = (n: number) => `part-${String(n).padStart(5, "0")}`;
 
@@ -341,13 +495,35 @@ export async function createMultipartUpload(
   meta: ObjectMeta = {},
 ) {
   objectFile(area, key);
-  const uploadId = nodeCrypto().randomBytes(16).toString("hex");
   const info: MultipartInfo = {
     area,
     key,
     meta: cleanMeta(meta),
     initiated: new Date().toISOString(),
   };
+  if (s3.s3Enabled()) {
+    const { CreateMultipartUploadCommand } = await s3.sdk();
+    const target = s3.areaTarget(area, key);
+    const response = await s3.send(
+      new CreateMultipartUploadCommand({
+        Bucket: target.bucket,
+        Key: target.key,
+        ContentType: info.meta.contentType ?? guessContentType(key),
+        ...(info.meta.contentDisposition && {
+          ContentDisposition: info.meta.contentDisposition,
+        }),
+        ...(info.meta.cacheControl && { CacheControl: info.meta.cacheControl }),
+        ...(info.meta.metadata && { Metadata: info.meta.metadata }),
+      }),
+    );
+    const uploadId = response.UploadId!;
+    await writeFileAtomic(
+      nodePath().join(multipartDir(uploadId), "upload.json"),
+      JSON.stringify(info),
+    );
+    return uploadId;
+  }
+  const uploadId = nodeCrypto().randomBytes(16).toString("hex");
   await writeFileAtomic(
     nodePath().join(multipartDir(uploadId), "upload.json"),
     JSON.stringify(info),
@@ -373,7 +549,27 @@ export async function uploadPart(
   if (!Number.isInteger(partNumber) || partNumber < 1 || partNumber > 10000) {
     throw new StoreError("InvalidPart", `Invalid part number: ${partNumber}`);
   }
-  await getMultipartUpload(uploadId);
+  const info = await getMultipartUpload(uploadId);
+  if (s3.s3Enabled()) {
+    const { tmp, md5, size } = await spool(body);
+    try {
+      const { UploadPartCommand } = await s3.sdk();
+      const target = s3.areaTarget(info.area, info.key);
+      const response = await s3.send(
+        new UploadPartCommand({
+          Bucket: target.bucket,
+          Key: target.key,
+          UploadId: uploadId,
+          PartNumber: partNumber,
+          Body: nodeFs().createReadStream(tmp),
+          ContentLength: size,
+        }),
+      );
+      return { etag: response.ETag ?? `"${md5.toString("hex")}"`, size };
+    } finally {
+      await nodeFsp().rm(tmp, { force: true });
+    }
+  }
   const dir = multipartDir(uploadId);
   const { tmp, md5, size } = await spool(body);
   const etag = `"${md5.toString("hex")}"`;
@@ -386,7 +582,33 @@ export async function uploadPart(
 }
 
 export async function listParts(uploadId: string) {
-  await getMultipartUpload(uploadId);
+  const info = await getMultipartUpload(uploadId);
+  if (s3.s3Enabled()) {
+    const { ListPartsCommand } = await s3.sdk();
+    const target = s3.areaTarget(info.area, info.key);
+    const parts: { partNumber: number; etag: string; size: number; lastModified: Date }[] = [];
+    let token: string | undefined;
+    do {
+      const page = await s3.send(
+        new ListPartsCommand({
+          Bucket: target.bucket,
+          Key: target.key,
+          UploadId: uploadId,
+          PartNumberMarker: token,
+        }),
+      );
+      for (const part of page.Parts ?? []) {
+        parts.push({
+          partNumber: part.PartNumber!,
+          etag: part.ETag ?? "",
+          size: part.Size ?? 0,
+          lastModified: part.LastModified ?? new Date(),
+        });
+      }
+      token = page.IsTruncated ? page.NextPartNumberMarker : undefined;
+    } while (token);
+    return parts;
+  }
   const dir = multipartDir(uploadId);
   const parts: { partNumber: number; etag: string; size: number; lastModified: Date }[] = [];
   for (const name of (await nodeFsp().readdir(dir)).sort()) {
@@ -413,6 +635,41 @@ export async function completeMultipartUpload(
 ): Promise<ObjectInfo> {
   const info = await getMultipartUpload(uploadId);
   const dir = multipartDir(uploadId);
+  if (s3.s3Enabled()) {
+    // S3 validates the parts itself (InvalidPart from the server, the same
+    // error the app would see against real S3). List first: once completed,
+    // the parts (and their sizes) are gone.
+    const listed = await listParts(uploadId);
+    if (listed.length === 0) {
+      throw new StoreError("InvalidPart", "No parts were uploaded");
+    }
+    const parts = (
+      requested?.length
+        ? requested.map((p) => ({ PartNumber: p.PartNumber!, ETag: p.ETag }))
+        : listed.map((p) => ({ PartNumber: p.partNumber, ETag: p.etag }))
+    ).sort((a, b) => a.PartNumber - b.PartNumber);
+    const { CompleteMultipartUploadCommand } = await s3.sdk();
+    const target = s3.areaTarget(info.area, info.key);
+    const response = await s3.send(
+      new CompleteMultipartUploadCommand({
+        Bucket: target.bucket,
+        Key: target.key,
+        UploadId: uploadId,
+        MultipartUpload: { Parts: parts },
+      }),
+    );
+    const size = listed.reduce((n, p) => n + p.size, 0);
+    await nodeFsp().rm(dir, { recursive: true, force: true });
+    const contentType = info.meta.contentType ?? guessContentType(info.key);
+    return {
+      key: info.key,
+      size,
+      etag: response.ETag ?? `"${size.toString(16)}"`,
+      lastModified: new Date(),
+      ...info.meta,
+      contentType,
+    };
+  }
   const stored = new Map((await listParts(uploadId)).map((p) => [p.partNumber, p]));
   const order = requested?.length
     ? requested.map((p) => p.PartNumber!)
@@ -458,6 +715,18 @@ export async function completeMultipartUpload(
 }
 
 export async function abortMultipartUpload(uploadId: string) {
+  const info = await getMultipartUpload(uploadId);
+  if (s3.s3Enabled()) {
+    const { AbortMultipartUploadCommand } = await s3.sdk();
+    const target = s3.areaTarget(info.area, info.key);
+    await s3.send(
+      new AbortMultipartUploadCommand({
+        Bucket: target.bucket,
+        Key: target.key,
+        UploadId: uploadId,
+      }),
+    );
+  }
   await nodeFsp().rm(multipartDir(uploadId), { recursive: true, force: true });
 }
 

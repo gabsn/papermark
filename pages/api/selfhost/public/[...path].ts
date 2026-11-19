@@ -118,7 +118,7 @@ async function serve(req: NextApiRequest, res: NextApiResponse, pathname: string
   }
   if (req.method === "HEAD") return res.end();
 
-  const stream = store.readObject(store.PUBLIC_AREA, pathname, range);
+  const stream = await store.readObject(store.PUBLIC_AREA, pathname, range);
   stream.on("error", (error) => res.destroy(error));
   stream.pipe(res);
 }

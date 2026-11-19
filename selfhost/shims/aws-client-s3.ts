@@ -169,7 +169,7 @@ export class GetObjectCommand extends Command {
         ContentLength: range.end - range.start + 1,
         ContentRange: `bytes ${range.start}-${range.end}/${info.size}`,
       }),
-      Body: withMixin(store.readObject(area, this.input.Key, range)),
+      Body: withMixin(await store.readObject(area, this.input.Key, range)),
     });
   }
   presign(): PresignTarget {

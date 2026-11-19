@@ -147,7 +147,9 @@ export class S3Store extends DataStore {
   async read(id: string): Promise<Readable> {
     const info = await this.readInfo(id);
     const { area, data } = this.files(id);
-    return info.completed ? store.readObject(area, id) : nodeFs().createReadStream(data);
+    return info.completed
+      ? await store.readObject(area, id)
+      : nodeFs().createReadStream(data);
   }
 
   getExpiration(): number {

@@ -121,7 +121,7 @@ async function serve(
   }
   if (req.method === "HEAD") return res.end();
 
-  const stream = store.readObject(area, key, range);
+  const stream = await store.readObject(area, key, range);
   stream.on("error", (error) => {
     console.error("[selfhost/files] read error", error);
     res.destroy(error);
