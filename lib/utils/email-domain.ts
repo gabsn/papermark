@@ -133,10 +133,15 @@ export function isEmailMatched(email: string, entry: string): boolean {
     return true;
   }
 
-  // Domain match (entry starts with @)
+  // Domain match (entry starts with @ or is a bare domain such as "acme.com")
   if (normalizedEntry.startsWith("@")) {
     const emailDomain = extractEmailDomain(normalizedEmail);
     return emailDomain === normalizedEntry;
+  }
+
+  if (!normalizedEntry.includes("@") && normalizedEntry.includes(".")) {
+    const emailDomain = extractEmailDomain(normalizedEmail);
+    return emailDomain === `@${normalizedEntry}`;
   }
 
   return false;

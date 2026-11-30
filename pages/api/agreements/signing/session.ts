@@ -26,6 +26,7 @@ import {
   mintSignedAgreementDownloadToken,
   verifySignedAgreementDownloadToken,
 } from "@/lib/signing/download-token";
+import { checkViewerEmailAccess } from "@/lib/utils/global-block-list";
 import { getIpAddress } from "@/lib/utils/ip";
 
 const optionalEmailSchema = z.preprocess((value) => {
@@ -138,8 +139,8 @@ export default async function handle(
       parseResult.data;
 
     const ipAddressValue = getIpAddress(req.headers);
-    // Run the independent rate-limit checks and agreement read in parallel; we still bail on a 429 before further work.
-    const [linkLimit, ipLimit, agreement] = await Promise.all([
+    // Run the independent rate-limit checks and agreement/link reads in parallel; we still bail on a 429 before further work.
+    const [linkLimit, ipLimit, agreement, link] = await Promise.all([
       ratelimit(100, "1 m").limit(`signing-session:${linkId}`),
       ratelimit(20, "1 m").limit(`signing-session:ip:${ipAddressValue}`),
       prisma.agreement.findFirst({
@@ -164,6 +165,19 @@ export default async function handle(
           signingExternalId: true,
         },
       }),
+      prisma.link.findUnique({
+        where: { id: linkId },
+        select: {
+          allowList: true,
+          denyList: true,
+          visitorGroups: {
+            select: {
+              visitorGroup: { select: { emails: true } },
+            },
+          },
+          team: { select: { globalBlockList: true } },
+        },
+      }),
     ]);
 
     if (!linkLimit.success || !ipLimit.success) {
@@ -174,6 +188,24 @@ export default async function handle(
 
     if (!agreement) {
       throw new TeamError("Agreement signing is not available for this link.");
+    }
+
+    const visitorGroupEmails =
+      link?.visitorGroups?.flatMap((vg) => vg.visitorGroup.emails) || [];
+    const emailAccess = checkViewerEmailAccess({
+      email: email ?? undefined,
+      allowList: [...(link?.allowList || []), ...visitorGroupEmails],
+      denyList: link?.denyList,
+      globalBlockList: link?.team?.globalBlockList,
+    });
+    if (emailAccess.denied) {
+      return res.status(403).json({
+        message:
+          emailAccess.error ??
+          (emailAccess.reason === "global"
+            ? "Access denied"
+            : "Unauthorized access"),
+      });
     }
 
     if (!isSigningAgreement(agreement)) {
